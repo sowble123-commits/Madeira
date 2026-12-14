@@ -2460,8 +2460,12 @@ struct ContentView: View {
         JITAutoEnable.running = true
         jitStatus = .testing   // a Play meanwhile waits for this request instead of starting its own
         _ = WireGuardLoopback.ensure()
-        // A tunnel that was just (re)started needs a moment for its handshake.
-        LoopbackProbe.waitUntilReachable(within: 3) { probe in
+        // A tunnel that was just (re)started needs a moment for its handshake. The WireGuard
+        // app retries a handshake about every 5 s once the peer answering 127.0.0.1:51820
+        // has changed (Madeira starts answering it at launch), so 3 s timed out on almost
+        // every launch. The probe returns as soon as the device answers, so a longer limit
+        // costs nothing when the tunnel is already up. env.MADEIRA_JIT_AUTO_WAIT sets it.
+        LoopbackProbe.waitUntilReachable(within: JITAutoEnable.waitSeconds) { probe in
             guard probe.reachable else {
                 JITAutoEnable.running = false
                 jitStatus = .unknown
@@ -2493,7 +2497,18 @@ struct ContentView: View {
     }
 
     /// One automatic JIT request at a time (launch and didBecomeActive both ask).
-    private enum JITAutoEnable { @MainActor static var running = false }
+    private enum JITAutoEnable {
+        @MainActor static var running = false
+
+        /// How long the automatic request waits for the loopback to answer: 20 s, or
+        /// env.MADEIRA_JIT_AUTO_WAIT (seconds, 1–60) in madeira.cfg.
+        static var waitSeconds: TimeInterval {
+            let raw = MadeiraConfig.all()["env.MADEIRA_JIT_AUTO_WAIT"]
+                ?? getenv("MADEIRA_JIT_AUTO_WAIT").map { String(cString: $0) } ?? ""
+            guard let value = Double(raw.trimmingCharacters(in: .whitespaces)), value.isFinite else { return 20 }
+            return min(max(value, 1), 60)
+        }
+    }
 
     /// Enable JIT finished: a Play that waited for it starts its game, only when the
     /// debugger is attached (so the start cannot ask for JIT again) and nothing else
