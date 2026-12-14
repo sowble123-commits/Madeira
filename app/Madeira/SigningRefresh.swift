@@ -4,6 +4,7 @@
 import Security
 import SwiftUI
 import UIKit
+import UserNotifications
 
 // Signing that runs out, renewed by Madeira itself (docs/JIT.md, "Refreshing the
 // signing").
@@ -560,6 +561,42 @@ struct DeveloperPortal {
             date = max(date, Date(timeIntervalSince1970: defaults.double(forKey: Self.renewedUntilKey)))
         }
         expires = date > Date() ? date : nil
+        scheduleExpiryReminders()
+    }
+
+    /// Reminders 48 and 24 hours before the signing runs out, as notifications, so they
+    /// come even when Madeira is not opened: the refresh itself runs only while Madeira
+    /// is in front (from `automaticDays` before), and the alert over the library from
+    /// `offerDays` only shows when it is opened. Every update moves them to the current
+    /// expiry, so a refresh that renewed the signing pushes them a week on, and they go
+    /// once nothing runs out weekly. Nothing here touches the sign-in or the refresh.
+    private static let reminderIDs = ["madeira.signing.expiry.48h", "madeira.signing.expiry.24h"]
+
+    private func scheduleExpiryReminders() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: Self.reminderIDs)
+        guard Self.enabled, let expires else { return }
+        let reminders: [(id: String, hours: Double, body: String)] = [
+            (Self.reminderIDs[0], 48, "Madeira 서명이 이틀 뒤 만료돼요. Madeira를 열면 스스로 갱신해요. 실패하면 SideInstaller로 다시 설치하세요."),
+            (Self.reminderIDs[1], 24, "Madeira 서명이 내일 만료돼요. 지금 Madeira를 열어 Settings › Signing에서 갱신하세요.")
+        ]
+        let due = reminders.compactMap { reminder -> UNNotificationRequest? in
+            let fire = expires.addingTimeInterval(-reminder.hours * 3600)
+            let wait = fire.timeIntervalSinceNow
+            guard wait > 60 else { return nil }
+            let content = UNMutableNotificationContent()
+            content.title = "Madeira 서명 만료 예정"
+            content.body = reminder.body
+            content.sound = .default
+            return UNNotificationRequest(identifier: reminder.id, content: content,
+                                         trigger: UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false))
+        }
+        guard !due.isEmpty else { return }
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            for request in due { center.add(request) }
+        }
+        LogStore.shared.log("[signing] expiry reminders set for \(due.map(\.identifier).joined(separator: ", "))")
     }
 
     /// Calendar days until the signing runs out: 0 is today.
