@@ -2481,24 +2481,48 @@ struct ContentView: View {
                 return
             }
             logStore.log("[jit-auto] \(reason): enabling JIT (Settings › JIT › Enable JIT when Madeira opens)")
-            jitCoordinator.enable { result in
+            autoEnableAttempt(1)
+        }
+    }
+
+    /// One try of the automatic request, after the loopback answered. A failure right
+    /// after a tunnel (re)starts is often passing (the helper's connection to lockdownd
+    /// drops while the handshake settles), so it is tried again, 2 s apart, up to
+    /// `JITAutoEnable.attempts` times, while JIT is still off and no game has started.
+    private func autoEnableAttempt(_ attempt: Int) {
+        jitCoordinator.enable { result in
+            switch result {
+            case .success:
                 JITAutoEnable.running = false
-                switch result {
-                case .success:
-                    jitStatus = .available
-                    logStore.log("[jit-auto] JIT enabled! Debugger attached.", level: .success)
-                case .failure(let failure):
-                    jitStatus = .unknown
-                    logStore.log("[jit-auto] JIT did not come on: \(failure.localizedDescription)")
+                jitStatus = .available
+                logStore.log("[jit-auto] JIT enabled! Debugger attached.", level: .success)
+            case .failure(let failure):
+                let again = attempt < JITAutoEnable.attempts && !StikJITHelper.ready && wine_process_is_running() == 0
+                logStore.log("[jit-auto] JIT did not come on (try \(attempt)/\(JITAutoEnable.attempts)): \(failure.localizedDescription)\(again ? "; trying again in 2 s" : "")")
+                if again {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated {
+                        guard !StikJITHelper.ready, wine_process_is_running() == 0 else {
+                            JITAutoEnable.running = false
+                            jitStatus = StikJITHelper.ready ? .available : .unknown
+                            launchAfterJITEnded(started: StikJITHelper.ready)
+                            return
+                        }
+                        autoEnableAttempt(attempt + 1)
+                    } }
+                    return
                 }
-                launchAfterJITEnded(started: StikJITHelper.ready)
+                JITAutoEnable.running = false
+                jitStatus = StikJITHelper.ready ? .available : .unknown
             }
+            launchAfterJITEnded(started: StikJITHelper.ready)
         }
     }
 
     /// One automatic JIT request at a time (launch and didBecomeActive both ask).
     private enum JITAutoEnable {
         @MainActor static var running = false
+        /// Tries of the request itself once the loopback answered (the first one included).
+        static let attempts = 3
 
         /// How long the automatic request waits for the loopback to answer: 20 s, or
         /// env.MADEIRA_JIT_AUTO_WAIT (seconds, 1–60) in madeira.cfg.
